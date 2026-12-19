@@ -88,6 +88,59 @@ def handle_mcp(msg):
     return {"jsonrpc": "2.0", "id": mid, "result": res}
 
 
+SCENE_LUA = r"""
+local cam = workspace.CurrentCamera
+local o = {}
+local cf = cam.CFrame
+table.insert(o, string.format("CAM,%.2f,%.2f,%.2f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.1f", cf.X,cf.Y,cf.Z, cf.XVector.X,cf.XVector.Y,cf.XVector.Z, cf.YVector.X,cf.YVector.Y,cf.YVector.Z, cf.ZVector.X,cf.ZVector.Y,cf.ZVector.Z, cam.FieldOfView))
+for _, p in ipairs(workspace:GetDescendants()) do
+  if p:IsA("BasePart") and not p:IsA("Terrain") and p.Transparency < 0.95 and not p:IsDescendantOf(cam) then
+    local c = p.CFrame
+    local col = p.Color
+    table.insert(o, string.format("%.1f,%.1f,%.1f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.1f,%.1f,%.1f,%d,%d,%d,%.2f,%s", c.X,c.Y,c.Z, c.XVector.X,c.XVector.Y,c.XVector.Z, c.YVector.X,c.YVector.Y,c.YVector.Z, c.ZVector.X,c.ZVector.Y,c.ZVector.Z, p.Size.X,p.Size.Y,p.Size.Z, col.R*255,col.G*255,col.B*255, p.Transparency, p.Name:gsub("[,;]", "")))
+  end
+end
+return table.concat(o, ";")
+"""
+
+VIEWER_HTML = r"""<!doctype html><html><head><meta charset="utf-8"><title>Studio viewer</title>
+<style>body{margin:0;overflow:hidden;font-family:sans-serif}#bar{position:fixed;top:10px;left:10px;background:#000a;color:#fff;padding:8px 12px;border-radius:8px;font-size:14px}
+button{margin-left:8px;padding:4px 10px}#tip{position:fixed;bottom:10px;left:10px;background:#000a;color:#fff;padding:6px 10px;border-radius:6px;font-size:13px;display:none}</style>
+<script type="importmap">{"imports":{"three":"https://unpkg.com/three@0.160.0/build/three.module.js","three/addons/":"https://unpkg.com/three@0.160.0/examples/jsm/"}}</script>
+</head><body><div id="bar"><span id="status">Loading from Studio...</span><button id="refresh">Refresh</button><button id="studiocam">Studio camera</button></div><div id="tip"></div>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+const renderer=new THREE.WebGLRenderer({antialias:true});renderer.setPixelRatio(devicePixelRatio);renderer.setSize(innerWidth,innerHeight);document.body.appendChild(renderer.domElement);
+const scene=new THREE.Scene();scene.background=new THREE.Color(0x87b8e8);scene.fog=new THREE.Fog(0xafcde8,800,4000);
+const camera=new THREE.PerspectiveCamera(70,innerWidth/innerHeight,0.5,8000);
+scene.add(new THREE.HemisphereLight(0xffffff,0x556655,1.2));const sun=new THREE.DirectionalLight(0xffffff,1.6);sun.position.set(0.35,0.85,0.4);scene.add(sun);
+const controls=new OrbitControls(camera,renderer.domElement);controls.enableDamping=true;controls.screenSpacePanning=true;
+let groups=[],names=[],studioCam=null;const box=new THREE.BoxGeometry(1,1,1);
+function setStudioCam(){if(!studioCam)return;const c=studioCam;camera.fov=c[12];camera.updateProjectionMatrix();camera.position.set(c[0],c[1],c[2]);
+ const t=new THREE.Vector3(c[0]-c[9]*100,c[1]-c[10]*100,c[2]-c[11]*100);controls.target.copy(t);controls.update();}
+async function load(){document.getElementById('status').textContent='Loading from Studio...';
+ const res=await fetch(location.pathname.replace(/\/$/,'')+'/scene');const txt=await res.text();
+ if(!res.ok){document.getElementById('status').textContent=txt;return;}
+ groups.forEach(g=>{scene.remove(g);g.dispose()});groups=[];names=[];
+ const recs=txt.split(';');const first=!studioCam;studioCam=recs[0].split(',').slice(1).map(Number);
+ const op=[],tr=[];for(let i=1;i<recs.length;i++){const v=recs[i].split(',');if(v.length<20)continue;const n=v.slice(0,19).map(Number);(n[18]>0.05?tr:op).push([n,v[19]]);}
+ const m=new THREE.Matrix4(),s=new THREE.Matrix4(),col=new THREE.Color();
+ for(const [list,transp] of [[op,false],[tr,true]]){if(!list.length)continue;
+  const mat=new THREE.MeshLambertMaterial({transparent:transp,opacity:transp?0.6:1,depthWrite:!transp});
+  const mesh=new THREE.InstancedMesh(box,mat,list.length);
+  list.forEach(([n,name],i)=>{m.set(n[3],n[6],n[9],n[0], n[4],n[7],n[10],n[1], n[5],n[8],n[11],n[2], 0,0,0,1);s.makeScale(n[12],n[13],n[14]);m.multiply(s);mesh.setMatrixAt(i,m);col.setRGB(n[15]/255,n[16]/255,n[17]/255,THREE.SRGBColorSpace);mesh.setColorAt(i,col);});
+  mesh.userData.names=list.map(x=>x[1]);scene.add(mesh);groups.push(mesh);}
+ document.getElementById('status').textContent=(op.length+tr.length)+' parts';if(first)setStudioCam();}
+document.getElementById('refresh').onclick=load;document.getElementById('studiocam').onclick=setStudioCam;
+const ray=new THREE.Raycaster(),ptr=new THREE.Vector2(),tip=document.getElementById('tip');
+renderer.domElement.addEventListener('dblclick',e=>{ptr.set(e.clientX/innerWidth*2-1,-(e.clientY/innerHeight)*2+1);ray.setFromCamera(ptr,camera);
+ const h=ray.intersectObjects(groups)[0];if(h){tip.style.display='block';tip.textContent=h.object.userData.names[h.instanceId];controls.target.copy(h.point);}});
+addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
+(function loop(){requestAnimationFrame(loop);controls.update();renderer.render(scene,camera)})();load();
+</script></body></html>"""
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
@@ -97,6 +150,13 @@ class H(BaseHTTPRequestHandler):
         self.send_response(code)
         if obj is not None:
             self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _raw(self, code, body, ctype):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -116,6 +176,15 @@ class H(BaseHTTPRequestHandler):
             return self._send(200, {"command": cmd})
         if self.path == "/":
             return self._send(200, {"status": "Duet Studio Bridge running"})
+        if self.path.rstrip("/") == f"/view/{TOKEN}":
+            return self._raw(200, VIEWER_HTML.encode(), "text/html; charset=utf-8")
+        if self.path == f"/view/{TOKEN}/scene":
+            r = send_to_plugin("run_luau", {"code": SCENE_LUA}, timeout=120)
+            if not r.get("ok"):
+                return self._raw(503, str(r.get("error")).encode(), "text/plain")
+            out = r.get("output") or ""
+            i = out.find("Returned: ")
+            return self._raw(200, out[i + 10:].encode() if i >= 0 else out.encode(), "text/plain")
         self._send(405 if self.path == f"/mcp/{TOKEN}" else 404, {"error": "not found"})
 
     def do_POST(self):
@@ -136,6 +205,17 @@ class H(BaseHTTPRequestHandler):
 
     def do_DELETE(self):
         self._send(200, {})
+
+    def do_HEAD(self):
+        self.send_response(200 if self.path == "/" or self.path == f"/mcp/{TOKEN}" else 404)
+        self.end_headers()
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "*")
+        self.end_headers()
 
 
 if __name__ == "__main__":
