@@ -23,6 +23,7 @@ lock = threading.Condition()
 queue = []          # commands waiting for the plugin
 results = {}        # id -> result dict
 last_poll = [0.0]   # when the plugin last checked in
+cam = {"studio": None, "studio_fov": 70, "studio_t": 0.0, "viewer": None, "viewer_t": 0.0}
 
 TOOLS = [
     {"name": "run_luau",
@@ -137,6 +138,19 @@ const ray=new THREE.Raycaster(),ptr=new THREE.Vector2(),tip=document.getElementB
 renderer.domElement.addEventListener('dblclick',e=>{ptr.set(e.clientX/innerWidth*2-1,-(e.clientY/innerHeight)*2+1);ray.setFromCamera(ptr,camera);
  const h=ray.intersectObjects(groups)[0];if(h){tip.style.display='block';tip.textContent=h.object.userData.names[h.instanceId];controls.target.copy(h.point);}});
 addEventListener('resize',()=>{camera.aspect=innerWidth/innerHeight;camera.updateProjectionMatrix();renderer.setSize(innerWidth,innerHeight)});
+let dragging=false,lastSent=null,lastStudioT=0,applying=false;const syncBtn=document.createElement('button');let sync=true;syncBtn.textContent='Linked camera: on';document.getElementById('bar').appendChild(syncBtn);
+syncBtn.onclick=()=>{sync=!sync;syncBtn.textContent='Linked camera: '+(sync?'on':'off')};
+controls.addEventListener('start',()=>dragging=true);controls.addEventListener('end',()=>dragging=false);
+function camArr(){camera.updateMatrixWorld();const e=camera.matrixWorld.elements;return [e[12],e[13],e[14],e[0],e[1],e[2],e[4],e[5],e[6],e[8],e[9],e[10]];}
+function differs(a,b){if(!a||!b)return true;for(let i=0;i<12;i++){if(Math.abs(a[i]-b[i])>(i<3?0.05:0.0005))return true}return false}
+async function syncCam(){if(sync&&studioCam){const c=camArr();const changed=differs(c,lastSent);
+ try{const r=await fetch(location.pathname.replace(/\/$/,'')+'/cam',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cf:c,changed:changed&&!applying})});
+  if(changed)lastSent=c;applying=false;const d=await r.json();
+  if(d.studio&&d.t>lastStudioT&&!dragging){lastStudioT=d.t;const v=d.studio;const dist=Math.max(10,camera.position.distanceTo(controls.target));
+   camera.position.set(v[0],v[1],v[2]);controls.target.set(v[0]-v[9]*dist,v[1]-v[10]*dist,v[2]-v[11]*dist);
+   if(d.fov){camera.fov=d.fov;camera.updateProjectionMatrix()}controls.update();lastSent=camArr();applying=true;}
+ }catch(e){}}setTimeout(syncCam,200);}
+syncCam();
 (function loop(){requestAnimationFrame(loop);controls.update();renderer.render(scene,camera)})();load();
 </script></body></html>"""
 
@@ -188,6 +202,18 @@ class H(BaseHTTPRequestHandler):
         self._send(405 if self.path == f"/mcp/{TOKEN}" else 404, {"error": "not found"})
 
     def do_POST(self):
+        if self.path == f"/plugin/{TOKEN}/cam":
+            b = self._body() or {}
+            if b.get("changed") or cam["studio"] is None:
+                cam["studio"], cam["studio_fov"], cam["studio_t"] = b.get("cf"), b.get("fov", 70), time.time()
+            newer = cam["viewer_t"] > cam["studio_t"]
+            return self._send(200, {"viewer": cam["viewer"] if newer else None, "t": cam["viewer_t"]})
+        if self.path == f"/view/{TOKEN}/cam":
+            b = self._body() or {}
+            if b.get("changed"):
+                cam["viewer"], cam["viewer_t"] = b.get("cf"), time.time()
+            newer = cam["studio_t"] > cam["viewer_t"]
+            return self._send(200, {"studio": cam["studio"] if newer else None, "fov": cam["studio_fov"], "t": cam["studio_t"]})
         if self.path == f"/plugin/{TOKEN}/result":
             r = self._body()
             with lock:
